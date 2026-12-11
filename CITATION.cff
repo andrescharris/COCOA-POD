@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "COCOA-POD (Python)"
+authors:
+  - family-names: "Charris-Molina"
+    given-names: "Andres"
+version: 1.0.0
+date-released: 2026-12-11
+license: MIT
+repository-code: "https://github.com/andrescharris/COCOA-POD"
+preferred-citation:
+  type: article
+  title: "Tackling the Peak Overlap Issue in NMR Metabolomics Studies: 1D Projected Correlation Traces from Statistical Correlation Analysis on Nontilted 2D 1H NMR J-Resolved Spectra"
+  authors:
+    - family-names: "Charris-Molina"
+      given-names: "A."
+    - family-names: "Riquelme"
+      given-names: "G."
+    - family-names: "Burdisso"
+      given-names: "P."
+    - family-names: "Hoijemberg"
+      given-names: "P. A."
+  journal: "Journal of Proteome Research"
+  volume: 18
+  start: 2241
+  end: 2253
+  year: 2019
+  doi: "10.1021/acs.jproteome.9b00093"

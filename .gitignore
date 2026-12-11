@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# Datos (muy grandes; GitHub no acepta archivos de más de 100 MB)
+*.mat
+*.csv
+
+# Figuras y resultados
+*.png
+*.tif
+*.tiff
+*.jpg
+*.pdf
+
+# VS Code y empaquetado
+.vscode/
+build/
+dist/
