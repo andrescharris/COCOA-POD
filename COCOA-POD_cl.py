@@ -48,6 +48,19 @@ NMRMULTIDB_FILE = "NMRMultiDB_Cl.py"
 
 BOX_WIDTH = 1                 # line width of the frame (box on) around the 1D and 2D plots
 
+# -------- Tilt + symmetrize (optional, same functions and values as MAPA) --------
+# Default: non-tilted JRES (ntJRES). With 'Tilt + symmetrize' the STOCSY 2D is done on the
+# tilted and symmetrized JRES: the input for CSMDB.
+RESOLUTION_TOLERANCE = 0.0004    # F1 and F2 resolutions differ (ppm): ask to interpolate
+# jresSymmetrize.m, odd number of F1 points: the centre row (J = 0) is replaced by the row
+# just before it, s(n1half, :). False = same as MATLAB.
+FIX_SYMMETRIZE_CENTER = False
+INTERPOLATION_QUESTION = (
+	'The resolution of F1 and F2 are different; the data must be interpolated to tilt them. '
+	'If you agree, press "Yes"; otherwise, press "No," and the data will be tilted without '
+	'interpolation. It is recommended to review the 2D spectrum with interpolation ("Yes") '
+	'and without interpolation ("No") to evaluate the quality of the traces')
+
 
 def bilinear(arr, x_axis, y_axis, x, y):
 	"""Bilinear interpolation of arr[y, x] at points (x, y), like MATLAB interp2.
@@ -60,6 +73,67 @@ def bilinear(arr, x_axis, y_axis, x, y):
 	wx, wy = fx - x0, fy - y0
 	return ((1 - wy) * ((1 - wx) * arr[y0, x0] + wx * arr[y0, x0 + 1]) +
 			wy * ((1 - wx) * arr[y0 + 1, x0] + wx * arr[y0 + 1, x0 + 1]))
+
+
+#------------------------Tilt + symmetrize (from MAPA, same as the MATLAB .m)-----------------------
+def matlab_round(x):
+	"""MATLAB round: halves away from zero (numpy rounds halves to even)."""
+	x = np.asarray(x, dtype=float)
+	return np.sign(x) * np.floor(np.abs(x) + 0.5)
+
+
+def needs_interpolation(f1, f2):
+	"""True if the F1 and F2 resolutions (ppm) differ more than the tolerance."""
+	res_f1, res_f2 = abs(f1[0] - f1[1]), abs(f2[0] - f2[1])
+	return abs(res_f1 - res_f2) > RESOLUTION_TOLERANCE
+
+
+def jres_tilt(f2, f1, spint):
+	"""jres_tilt.m: each F1 row shifted (circshift) by round((f1 - f1(1)) / df2) points,
+	corrected so that the centre row is not moved. F1 and F2 in ppm. 2D or 3D (F1 x F2 x ...)."""
+	df2 = f2[1] - f2[0]
+	nshift = matlab_round((np.asarray(f1) - f1[0]) / df2).astype(int)
+	nshift -= nshift[int(matlab_round(len(f1) / 2)) - 1]        # nshift(round(length(f1)/2))
+	tilt = np.empty_like(spint)
+	for row, shift in enumerate(nshift):
+		tilt[row] = np.roll(spint[row], shift, axis=0)
+	return tilt
+
+
+def jres_tilt_interp(f2, f1, spint):
+	"""interp2(f2mat, f1mat, spint, f2mat - f1mat, f1mat): each F1 row read at f2 - f1,
+	linear interpolation, NaN outside the spectrum (as interp2). 2D or 3D."""
+	f2 = np.asarray(f2, dtype=float)
+	order = np.argsort(f2)                       # np.interp needs an increasing axis
+	f2_sorted = f2[order]
+	tilt = np.empty(spint.shape, dtype=np.float32)
+	for row, f1_value in enumerate(f1):
+		values = spint[row][order]
+		query = f2 - f1_value
+		if values.ndim == 1:
+			tilt[row] = np.interp(query, f2_sorted, values, left=np.nan, right=np.nan)
+		else:
+			for s in range(values.shape[1]):
+				tilt[row, :, s] = np.interp(query, f2_sorted, values[:, s],
+											left=np.nan, right=np.nan)
+	return tilt
+
+
+def jres_symmetrize(s, fix_center=FIX_SYMMETRIZE_CENTER):
+	"""jresSymmetrize.m: each point = min(point, mirror point across the centre of F1).
+	NaN are ignored as MATLAB min (np.fmin). 2D or 3D (F1 x F2 x ...)."""
+	n1 = s.shape[0]
+	n1half = n1 // 2
+	if n1 % 2 == 1:
+		top = s[:n1half]                                   # s(1:n1half, :)        J < 0
+		bottom = s[n1half + 1:n1][::-1]                    # flipud(s(n1half+2:n1, :))  J > 0
+		half = np.fmin(top, bottom)
+		center = s[n1half] if fix_center else s[n1half - 1]  # MATLAB: s(n1half, :)
+		return np.concatenate([half, center[None], half[::-1]], axis=0)
+	top = s[:n1half]
+	bottom = s[n1half:][::-1]
+	half = np.fmin(top, bottom)
+	return np.concatenate([half, half[::-1]], axis=0)
 
 
 class SaveFigureDialog(QDialog):
@@ -237,6 +311,18 @@ class MainWindow(QMainWindow):
 		self.load_data = QPushButton("3. Load data")
 		self.load_data.clicked.connect(self.load_jres)
 		row_1_2.addWidget(self.load_data)
+
+		# Optional: tilt + symmetrize (as MAPA). Default: non-tilted JRES (ntJRES)
+		self.tilt_check = QCheckBox("Tilt + sym.")
+		self.tilt_check.setToolTip(
+			"Unchecked (default): STOCSY 2D on the non-tilted JRES (ntJRES), as COCOA-POD.\n"
+			"Checked: at Load data the JRES are tilted and symmetrized (as MAPA:\n"
+			"jres_tilt, jresSymmetrize; F2 is not changed). If the F1 and F2\n"
+			"resolutions differ, you are asked whether to interpolate.\n"
+			"Use it to make the tilted STOCSY 2D for CSMDB (NMRMultiDB).\n"
+			"Changing it needs Load data again.")
+		self.tilt_check.toggled.connect(self.tilt_mode_changed)
+		row_1_2.addWidget(self.tilt_check)
 
 		# Frame 2: STOCSY
 		frame2 = QGroupBox("STOCSY")
@@ -548,15 +634,24 @@ class MainWindow(QMainWindow):
 			result = self.read_mat_file()
 		if result is None:
 			return
-		self.f1_raw, self.f2_axis, self.JRES = result
+		f1, f2, JRES = result
 
 		# Empty cells (e.g. a tab at the end of each CSV line) become NaN and would
 		# make the whole STOCSY NaN: replace them by 0
-		n_nan = int(np.isnan(self.JRES).sum())
+		n_nan = int(np.isnan(JRES).sum())
 		if n_nan:
-			np.nan_to_num(self.JRES, copy=False)
+			np.nan_to_num(JRES, copy=False)
 			note = f"{n_nan} empty values set to 0"
 			self.load_info = f"{self.load_info}  |  {note}" if self.load_info else note
+
+		# Optional: tilt + symmetrize (as MAPA), the input for CSMDB
+		self.jres_mode = {"tilted": False, "interpolated": False}
+		if self.tilt_check.isChecked():
+			result = self.tilt_symmetrize(f1, f2, JRES)
+			if result is None:
+				return
+			f2, JRES = result
+		self.f1_raw, self.f2_axis, self.JRES = f1, f2, JRES
 
 		self.mean_jres = np.nan_to_num(self.JRES.mean(axis=2))
 		self.mean_jres[self.mean_jres < 0] = 0
@@ -572,7 +667,7 @@ class MainWindow(QMainWindow):
 		self.plot_jres_contour()
 		nf1, nf2, n = self.JRES.shape
 		self.statusBar().showMessage(
-			f"Loaded {n} spectra  |  F1: {nf1} points ({self.f1_axis.min():.1f} to "
+			f"Loaded {n} spectra  |  {self.mode_text()}  |  F1: {nf1} points ({self.f1_axis.min():.1f} to "
 			f"{self.f1_axis.max():.1f} Hz)  |  F2: {nf2} points  |  {self.spec_freq:g} MHz"
 			+ (f"  |  {self.load_info}" if self.load_info else ""))
 
@@ -686,6 +781,46 @@ class MainWindow(QMainWindow):
 		self.files = [path]
 		self.load_info = f"MATLAB: {cube_name}{cube.shape}, f1 = {f1_name}, f2 = {f2_name}"
 		return f1, f2, JRES
+
+	#------------------------Tilt + symmetrize (optional)-----------------------
+	def tilt_symmetrize(self, f1, f2, JRES):
+		"""As MAPA (prepare_dataset): tilt (with or without interpolation, asked if the F1
+		and F2 resolutions differ) and symmetrize. No zeros are added to F2 here (MAPA adds
+		them for its traces): F2 stays the same as the loaded data.
+		F1 must be in ppm for the tilt: if it was given in Hz it is divided by the MHz."""
+		f1_ppm = np.asarray(f1, dtype=float)
+		if np.abs(f1_ppm).max() >= 1.0:              # F1 in Hz -> ppm
+			f1_ppm = f1_ppm / self.spec_freq
+		interpolate = False
+		if needs_interpolation(f1_ppm, f2):
+			answer = QMessageBox.question(
+				self, "Interpolation", INTERPOLATION_QUESTION,
+				QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+				QMessageBox.StandardButton.Yes)
+			interpolate = answer == QMessageBox.StandardButton.Yes
+		self.statusBar().showMessage("Tilting and symmetrizing the JRES ...")
+		QApplication.processEvents()
+		f2 = np.asarray(f2, dtype=float)
+		tilt = jres_tilt_interp(f2, f1_ppm, JRES) if interpolate else jres_tilt(f2, f1_ppm, JRES)
+		JRES = jres_symmetrize(tilt).astype(np.float32)
+		n_out = int(np.isnan(JRES).sum())
+		if n_out:                                    # interp2: NaN outside the spectrum -> 0
+			np.nan_to_num(JRES, copy=False)
+		self.jres_mode = {"tilted": True, "interpolated": interpolate}
+		return f2.astype(np.float32), JRES
+
+	def mode_text(self):
+		mode = getattr(self, "jres_mode", {"tilted": False})
+		if not mode["tilted"]:
+			return "ntJRES (not tilted)"
+		return ("tilted + symmetrized, " +
+				("with interpolation" if mode["interpolated"] else "without interpolation"))
+
+	def tilt_mode_changed(self, checked):
+		if hasattr(self, "JRES") and checked != getattr(self, "jres_mode", {}).get("tilted", False):
+			self.statusBar().showMessage(
+				("Tilt + symmetrize" if checked else "Non-tilted JRES") +
+				" selected: press Load data again to apply it")
 
 	#------------------------F1 axis (ppm -> Hz)-----------------------
 	def compute_f1_axis(self):
@@ -821,7 +956,8 @@ class MainWindow(QMainWindow):
 
 	def plot_jres_contour(self, keep_view=False):
 		keep = self.start_plot()
-		self.view.setTitle("Mean JRES")
+		tilted = getattr(self, "jres_mode", {}).get("tilted", False)
+		self.view.setTitle("Mean JRES (tilted + symmetrized)" if tilted else "Mean JRES")
 		self.stocsy_contours, self.stocsy_levels = [], []
 		self.stocsy_shown = False
 		self.draw_mean_contours()
@@ -1067,7 +1203,9 @@ class MainWindow(QMainWindow):
 		# Colour bar for |r|
 		self.colorbar = self.make_colorbar(self.view)
 
-		self.view.setTitle(f"STOCSY 2D  |  driver: {f2[i2]:.4f} ppm, {f1[i1]:.2f} Hz")
+		tilted = self.jres_mode["tilted"]
+		self.view.setTitle(f"STOCSY 2D{' (tilted + symmetrized)' if tilted else ''}  |  "
+						   f"driver: {f2[i2]:.4f} ppm, {f1[i1]:.2f} Hz")
 		self.stocsy_shown = True
 		self.finish_plot(keep, show_peaks=False)   # no peak-picking markers on the STOCSY
 		self.plot_1d_stocsy(r_min)
@@ -1158,7 +1296,8 @@ class MainWindow(QMainWindow):
 		v.addItem(drv)
 		self.items_1d_stocsy.append(drv)             # the driver goes with the 1D STOCSY
 		self.colorbar1d = self.make_colorbar(v)    # same width as the 2D -> axes aligned
-		v.setTitle("p-(ntJRES-STOCSY): sum of covariance, colour = max correlation")
+		kind = "tJRES" if self.jres_mode["tilted"] else "ntJRES"
+		v.setTitle(f"p-({kind}-STOCSY): sum of covariance, colour = max correlation")
 		self.update_1d_visibility()
 
 	def wheelEvent(self, ev, axis=None):
@@ -1389,6 +1528,8 @@ class MainWindow(QMainWindow):
 	def stocsy_name(self, kind, ext):
 		"""Default file name with the driver, e.g. COCOA_1D_STOCSY_driver_1.4904ppm_3.66Hz.csv"""
 		i1, i2 = self.stocsy_driver
+		if getattr(self, "jres_mode", {}).get("tilted"):
+			kind += "_tilt"                          # e.g. COCOA_2D_tilt_STOCSY_driver_...
 		return (f"COCOA_{kind}_STOCSY_driver_{self.f2_axis[i2]:.4f}ppm_"
 				f"{self.f1_axis[i1]:.2f}Hz.{ext}")
 
@@ -1432,8 +1573,12 @@ class MainWindow(QMainWindow):
 			"driver_ppm": float(self.f2_axis[i2]),
 			"driver_Hz": float(self.f1_axis[i1]),
 			"spectrometer_MHz": float(getattr(self, "spec_freq", 0) or 0),
+			# how the JRES were processed (CSMDB in NMRMultiDB needs the tilted one)
+			"tilted": int(self.jres_mode["tilted"]),
+			"symmetrized": int(self.jres_mode["tilted"]),
+			"interpolated": int(self.jres_mode["interpolated"]),
 		}, do_compression=True)
-		self.statusBar().showMessage(f"2D STOCSY saved: {path}")
+		self.statusBar().showMessage(f"2D STOCSY saved ({self.mode_text()}): {path}")
 
 	def open_nmrmultidb(self):
 		"""Open NMRMultiDB in its own window. It is looked for in the folder of this file
